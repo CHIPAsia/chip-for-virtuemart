@@ -286,22 +286,66 @@ class plgVmPaymentChip extends vmPSPlugin
 	}
 
 	/**
+	 * Sign an order number for the customer redirect URLs.
+	 *
+	 * The success/failure/cancel redirect URLs are reachable by anyone who knows
+	 * an order number, so they carry an HMAC keyed with the payment method's
+	 * secret key. A matching token proves the URL was issued by this plugin.
+	 *
+	 * @param string $orderNumber
+	 * @param object $method
+	 *
+	 * @return string
+	 */
+	private function buildRedirectToken($orderNumber, $method)
+	{
+		$secret = isset($method->secret_key) ? (string) $method->secret_key : '';
+
+		return hash_hmac('sha256', (string) $orderNumber, $secret);
+	}
+
+	/**
+	 * Verify a redirect token against the order number and method secret.
+	 *
+	 * @param string $orderNumber
+	 * @param string $token
+	 * @param object $method
+	 *
+	 * @return bool
+	 */
+	private function verifyRedirectToken($orderNumber, $token, $method)
+	{
+		if ($orderNumber === '' || $token === '')
+		{
+			return false;
+		}
+
+		return hash_equals($this->buildRedirectToken($orderNumber, $method), (string) $token);
+	}
+
+	/**
 	 * Build the response/notification URLs for the current order.
 	 *
 	 * @param object $order
+	 * @param object $method payment method config object
 	 *
 	 * @return array{notification: string, response: string, cancel: string}
 	 */
-	private function buildUrls($order)
+	private function buildUrls($order, $method)
 	{
 		$bt = $order['details']['BT'];
 		$root = JURI::root();
 		$itemId = vRequest::getInt('Itemid', 0);
 		$lang = vRequest::getCmd('lang', '');
+		$orderNumber = (string) $bt->order_number;
+		$paymentMethodId = (int) $bt->virtuemart_paymentmethod_id;
+		$token = rawurlencode($this->buildRedirectToken($orderNumber, $method));
+		$encodedOrderNumber = rawurlencode($orderNumber);
+		$encodedLang = rawurlencode((string) $lang);
 
-		$notificationUrl = $root . 'index.php?option=com_virtuemart&view=pluginresponse&task=pluginnotification&tmpl=component&lang=' . $lang;
-		$responseUrl = $root . 'index.php?option=com_virtuemart&view=pluginresponse&task=pluginresponsereceived&on=' . $bt->order_number . '&pm=' . $bt->virtuemart_paymentmethod_id . '&Itemid=' . $itemId . '&lang=' . $lang;
-		$cancelUrl = $root . 'index.php?option=com_virtuemart&view=pluginresponse&task=pluginUserPaymentCancel&on=' . $bt->order_number . '&pm=' . $bt->virtuemart_paymentmethod_id . '&Itemid=' . $itemId . '&lang=' . $lang;
+		$notificationUrl = $root . 'index.php?option=com_virtuemart&view=pluginresponse&task=pluginnotification&tmpl=component&lang=' . $encodedLang;
+		$responseUrl = $root . 'index.php?option=com_virtuemart&view=pluginresponse&task=pluginresponsereceived&on=' . $encodedOrderNumber . '&pm=' . $paymentMethodId . '&Itemid=' . $itemId . '&lang=' . $encodedLang . '&token=' . $token;
+		$cancelUrl = $root . 'index.php?option=com_virtuemart&view=pluginresponse&task=pluginUserPaymentCancel&on=' . $encodedOrderNumber . '&pm=' . $paymentMethodId . '&Itemid=' . $itemId . '&lang=' . $encodedLang . '&token=' . $token;
 
 		return array(
 			'notification' => $notificationUrl,
@@ -369,7 +413,7 @@ class plgVmPaymentChip extends vmPSPlugin
 
 		$this->storePSPluginInternalData($dbValues);
 
-		$urls = $this->buildUrls($order);
+		$urls = $this->buildUrls($order, $method);
 
 		$api = $this->getApi($method);
 		$params = $this->buildPurchaseParams(
@@ -529,7 +573,9 @@ class plgVmPaymentChip extends vmPSPlugin
 
 		$api = $this->getApi($method);
 
-		// Verify signature when available.
+		// Trust the callback body only when its X-Signature verifies against the
+		// CHIP public key. Without a valid signature, fetch the authoritative
+		// purchase status from the CHIP API instead of trusting caller input.
 		$signatureOk = false;
 		if ($signature !== '')
 		{
@@ -537,18 +583,24 @@ class plgVmPaymentChip extends vmPSPlugin
 			$signatureOk = ($publicKey !== false && $api->verifySignature($content, $signature, $publicKey));
 		}
 
-		if ($signature !== '' && !$signatureOk)
+		if ($signatureOk)
+		{
+			$decoded = $content !== '' ? json_decode($content, true) : null;
+			if (is_array($decoded) && !empty($decoded['id']) && (string) $decoded['id'] === $paymentId)
+			{
+				$payment = $decoded;
+			}
+			else
+			{
+				$this->logInfo('CHIP notification payload/id mismatch for ' . $paymentId, 'ERROR');
+			}
+		}
+		elseif ($signature !== '')
 		{
 			$this->logInfo('CHIP notification signature verification failed for ' . $paymentId, 'ERROR');
-			// Fall back to API status check (do not trust unsigned payload).
-			$payment = $api->getPurchase($paymentId);
-		}
-		elseif ($content !== '')
-		{
-			$payment = json_decode($content, true);
 		}
 
-		// Last resort: fetch status from the API.
+		// Always resolve unverified or missing signatures from the API.
 		if (!is_array($payment) || empty($payment['id']))
 		{
 			$payment = $api->getPurchase($paymentId);
@@ -688,6 +740,7 @@ class plgVmPaymentChip extends vmPSPlugin
 
 		$virtuemartPaymentMethodId = vRequest::getInt('pm', 0);
 		$orderNumber = vRequest::getString('on', '');
+		$token = vRequest::getString('token', '');
 
 		if (!($method = $this->getVmPluginMethod($virtuemartPaymentMethodId)))
 		{
@@ -696,6 +749,13 @@ class plgVmPaymentChip extends vmPSPlugin
 
 		if (!$this->selectedThisElement($method->payment_element))
 		{
+			return null;
+		}
+
+		if (!$this->verifyRedirectToken($orderNumber, $token, $method))
+		{
+			$this->logInfo('CHIP response token verification failed for order ' . $orderNumber, 'ERROR');
+
 			return null;
 		}
 
@@ -742,7 +802,7 @@ class plgVmPaymentChip extends vmPSPlugin
 			}
 		}
 
-		$link = JRoute::_('index.php?option=com_virtuemart&view=orders&layout=details&order_number=' . $orderNumber . '&order_pass=' . $order['details']['BT']->order_pass, false);
+		$link = JRoute::_('index.php?option=com_virtuemart&view=orders&layout=details&order_number=' . rawurlencode((string) $orderNumber) . '&order_pass=' . rawurlencode((string) $order['details']['BT']->order_pass), false);
 		$html .= '<br /><a class="vm-button-correct" href="' . $link . '">' . vmText::_('COM_VIRTUEMART_ORDER_VIEW_ORDER') . '</a>';
 
 		$cart = VirtueMartCart::getCart();
@@ -764,10 +824,28 @@ class plgVmPaymentChip extends vmPSPlugin
 		}
 
 		$orderNumber = vRequest::getString('on', '');
-		$virtuemartPaymentMethodId = vRequest::getInt('pm', '');
+		$virtuemartPaymentMethodId = vRequest::getInt('pm', 0);
+		$token = vRequest::getString('token', '');
 
 		if (empty($orderNumber) || empty($virtuemartPaymentMethodId) || !$this->selectedThisByMethodId($virtuemartPaymentMethodId))
 		{
+			return null;
+		}
+
+		if (!($method = $this->getVmPluginMethod($virtuemartPaymentMethodId)))
+		{
+			return null;
+		}
+
+		if (!$this->selectedThisElement($method->payment_element))
+		{
+			return null;
+		}
+
+		if (!$this->verifyRedirectToken($orderNumber, $token, $method))
+		{
+			$this->logInfo('CHIP cancel token verification failed for order ' . $orderNumber, 'ERROR');
+
 			return null;
 		}
 
@@ -779,6 +857,32 @@ class plgVmPaymentChip extends vmPSPlugin
 		if (!($paymentTable = $this->getDataByOrderId($virtuemartOrderId)))
 		{
 			return null;
+		}
+
+		// Never let a replayed cancel URL downgrade a completed payment.
+		$storedStatus = isset($paymentTable->chip_status) ? strtolower((string) $paymentTable->chip_status) : '';
+		if ($storedStatus === 'paid' || $storedStatus === 'refunded')
+		{
+			return null;
+		}
+
+		$purchaseId = isset($paymentTable->chip_purchase_id) ? (string) $paymentTable->chip_purchase_id : '';
+		if ($purchaseId !== '')
+		{
+			$api = $this->getApi($method);
+			$payment = $api->getPurchase($purchaseId);
+
+			if (!is_array($payment) || empty($payment['id']))
+			{
+				// Fail closed when the gateway status cannot be verified.
+				return null;
+			}
+
+			$gatewayStatus = isset($payment['status']) ? strtolower((string) $payment['status']) : '';
+			if ($gatewayStatus === 'paid' || $gatewayStatus === 'refunded')
+			{
+				return null;
+			}
 		}
 
 		vmInfo(vmText::_('VMPAYMENT_CHIP_PAYMENT_CANCELLED'));
