@@ -1046,7 +1046,23 @@ class plgVmPaymentChip extends vmPSPlugin
 				'comments'          => $comments,
 			);
 
-			if ($modelOrder->updateStatusForOneOrder($virtuemartOrderId, $orderData, true) === false)
+			try
+			{
+				$updated = $modelOrder->updateStatusForOneOrder($virtuemartOrderId, $orderData, true);
+			}
+			catch (Throwable $e)
+			{
+				// Roll the claim back so a later notification can retry.
+				$this->updateInternalDataIfStatus($virtuemartOrderId, $status, array('chip_status' => $storedStatus));
+				$this->logInfo(
+					'CHIP status ' . $status . ' threw while updating order ' . $reference . ': ' . $e->getMessage(),
+					'ERROR'
+				);
+
+				throw $e;
+			}
+
+			if ($updated === false)
 			{
 				// Roll the claim back so a later notification can retry.
 				$this->updateInternalDataIfStatus($virtuemartOrderId, $status, array('chip_status' => $storedStatus));
