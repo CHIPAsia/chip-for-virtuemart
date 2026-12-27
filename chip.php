@@ -503,6 +503,53 @@ class plgVmPaymentChip extends vmPSPlugin
 	}
 
 	/**
+	 * Atomically update the plugin internal data row only when chip_status
+	 * still holds the expected value. Used to claim a status transition so
+	 * concurrent webhook/redirect requests cannot both apply it.
+	 *
+	 * @param int    $virtuemartOrderId
+	 * @param string $expectedStatus current chip_status value
+	 * @param array  $values         column => value
+	 *
+	 * @return bool true when this caller changed the row
+	 */
+	private function updateInternalDataIfStatus($virtuemartOrderId, $expectedStatus, $values)
+	{
+		if (empty($values))
+		{
+			return false;
+		}
+
+		$db = JFactory::getDbo();
+		$set = array();
+		foreach ($values as $column => $value)
+		{
+			$set[] = '`' . $column . '` = ' . $db->quote($value);
+		}
+
+		$query = 'UPDATE `' . $this->_tablename . '` SET ' . implode(', ', $set)
+			. ' WHERE `virtuemart_order_id` = ' . (int) $virtuemartOrderId
+			. ' AND COALESCE(`chip_status`, ' . $db->quote('') . ') = ' . $db->quote((string) $expectedStatus);
+
+		$db->setQuery($query);
+
+		try
+		{
+			$db->execute();
+
+			// getAffectedRows() works across Joomla 3/4/5 (Joomla 3's
+			// execute() only returns a boolean, not the affected row count).
+			return ((int) $db->getAffectedRows()) > 0;
+		}
+		catch (Exception $e)
+		{
+			$this->logInfo('updateInternalDataIfStatus failed: ' . $e->getMessage(), 'ERROR');
+
+			return false;
+		}
+	}
+
+	/**
 	 * Render the payment response table shown on the thank-you page.
 	 *
 	 * @param object $paymentTable
@@ -915,8 +962,10 @@ class plgVmPaymentChip extends vmPSPlugin
 		// the VirtueMart order status.
 		if ($storedGroup !== '' && $storedGroup === $incomingGroup && $incomingGroup !== 'refunded')
 		{
-			$this->updateInternalData($virtuemartOrderId, array('chip_status' => $status));
-			$this->logInfo('CHIP status ' . $status . ' recorded for order ' . $reference, 'message');
+			if ($this->updateInternalDataIfStatus($virtuemartOrderId, $storedStatus, array('chip_status' => $status)))
+			{
+				$this->logInfo('CHIP status ' . $status . ' recorded for order ' . $reference, 'message');
+			}
 
 			return;
 		}
@@ -973,6 +1022,22 @@ class plgVmPaymentChip extends vmPSPlugin
 			$shouldUpdateOrder = false;
 		}
 
+		// Claim the transition atomically before updating the order or
+		// notifying the customer. The webhook and the success redirect can
+		// process the same purchase concurrently; only the request whose
+		// conditional update changes chip_status may continue. Setting the
+		// status first also means plgVmOnUpdateOrderPayment() sees refunded
+		// and does not call the refund API a second time.
+		if (!$this->updateInternalDataIfStatus($virtuemartOrderId, $storedStatus, array('chip_status' => $status)))
+		{
+			$this->logInfo(
+				'CHIP status ' . $status . ' already applied or changed concurrently for order ' . $reference,
+				'message'
+			);
+
+			return;
+		}
+
 		if ($shouldUpdateOrder)
 		{
 			$orderData = array(
@@ -981,11 +1046,15 @@ class plgVmPaymentChip extends vmPSPlugin
 				'comments'          => $comments,
 			);
 
-			$modelOrder->updateStatusForOneOrder($virtuemartOrderId, $orderData, true);
-		}
+			if ($modelOrder->updateStatusForOneOrder($virtuemartOrderId, $orderData, true) === false)
+			{
+				// Roll the claim back so a later notification can retry.
+				$this->updateInternalDataIfStatus($virtuemartOrderId, $status, array('chip_status' => $storedStatus));
+				$this->logInfo('CHIP status ' . $status . ' could not update order ' . $reference, 'ERROR');
 
-		// Record the status in the internal table.
-		$this->updateInternalData($virtuemartOrderId, array('chip_status' => $status));
+				return;
+			}
+		}
 
 		// Clear the cart once the payment is successful.
 		if ($incomingGroup === 'success')
@@ -1255,6 +1324,18 @@ class plgVmPaymentChip extends vmPSPlugin
 		}
 
 		$statusRefunded = isset($method->status_refunded) ? $method->status_refunded : 'R';
+
+		// The gateway already reports this purchase as refunded (for example
+		// processPaymentStatus() moved the order after CHIP reported
+		// `refunded`, and set chip_status before updating the order). Do not
+		// call the refund API again.
+		$storedStatus = isset($payment->chip_status) ? strtolower(trim((string) $payment->chip_status)) : '';
+		if ($storedStatus === 'refunded')
+		{
+			$this->logInfo('CHIP refund skipped, purchase already refunded: ' . $purchaseId, 'message');
+
+			return null;
+		}
 
 		// Refund when transitioning into the refunded status.
 		if ($oldOrderStatus !== $statusRefunded && $order->order_status === $statusRefunded)
