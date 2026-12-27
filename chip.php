@@ -594,12 +594,14 @@ class plgVmPaymentChip extends vmPSPlugin
 			$signatureOk = ($publicKey !== false && $api->verifySignature($content, $signature, $publicKey));
 		}
 
+		$verifiedCallback = false;
 		if ($signatureOk)
 		{
 			$decoded = $content !== '' ? json_decode($content, true) : null;
 			if (is_array($decoded) && !empty($decoded['id']) && (string) $decoded['id'] === $paymentId)
 			{
 				$payment = $decoded;
+				$verifiedCallback = true;
 			}
 			else
 			{
@@ -622,9 +624,139 @@ class plgVmPaymentChip extends vmPSPlugin
 			return null;
 		}
 
-		$this->processPaymentStatus($payment, $method);
+		$this->processPaymentStatus($payment, $method, $verifiedCallback);
 
 		return true;
+	}
+
+	/**
+	 * Whether a CHIP purchase status represents a completed payment.
+	 *
+	 * @param string $status
+	 *
+	 * @return bool
+	 */
+	private function isSuccessStatus($status)
+	{
+		return in_array(strtolower(trim((string) $status)), array('paid', 'cleared', 'settled'), true);
+	}
+
+	/**
+	 * Group CHIP purchase statuses into the order transitions they represent.
+	 * Unknown/other statuses (pending_refund, chargeback, ...) return '' so the
+	 * order is left unchanged until a known status is observed.
+	 *
+	 * @param string $status
+	 *
+	 * @return string pending|success|refunded|failed|''
+	 */
+	private function getStatusGroup($status)
+	{
+		switch (strtolower(trim((string) $status)))
+		{
+			case 'created':
+			case 'sent':
+			case 'viewed':
+			case 'pending':
+				return 'pending';
+			case 'paid':
+			case 'cleared':
+			case 'settled':
+				return 'success';
+			case 'refunded':
+				return 'refunded';
+			case 'expired':
+			case 'cancelled':
+			case 'failed':
+				return 'failed';
+			default:
+				return '';
+		}
+	}
+
+	/**
+	 * Order stages of statuses within each lifecycle group (higher = later).
+	 *
+	 * @param string $status
+	 *
+	 * @return int
+	 */
+	private function getStatusRank($status)
+	{
+		switch (strtolower(trim((string) $status)))
+		{
+			case 'created':
+			case 'paid':
+			case 'refunded':
+			case 'expired':
+				return 1;
+			case 'sent':
+			case 'cleared':
+			case 'cancelled':
+				return 2;
+			case 'viewed':
+			case 'settled':
+			case 'failed':
+				return 3;
+			case 'pending':
+				return 4;
+			default:
+				return 0;
+		}
+	}
+
+	/**
+	 * Whether moving from one known status group to another is a normal
+	 * forward transition (and therefore safe to apply from a callback snapshot).
+	 *
+	 * @param string $fromStatus
+	 * @param string $toStatus
+	 *
+	 * @return bool
+	 */
+	private function isForwardStatusTransition($fromStatus, $toStatus)
+	{
+		$from = $this->getStatusGroup($fromStatus);
+		$to   = $this->getStatusGroup($toStatus);
+
+		if ($from === '' || $to === '')
+		{
+			return false;
+		}
+
+		if ($from === $to)
+		{
+			return $this->getStatusRank($toStatus) >= $this->getStatusRank($fromStatus);
+		}
+
+		if ($from === 'pending' && in_array($to, array('success', 'failed'), true))
+		{
+			return true;
+		}
+
+		if ($from === 'success' && $to === 'refunded')
+		{
+			return true;
+		}
+
+		return false;
+	}
+
+	/**
+	 * Allowlist of unpaid CHIP statuses that may still be cancelled from a
+	 * redirect (never paid/cleared/settled/refunded/pending_refund/chargeback).
+	 *
+	 * @param string $status
+	 *
+	 * @return bool
+	 */
+	private function isCancelableUnpaidStatus($status)
+	{
+		return in_array(
+			strtolower(trim((string) $status)),
+			array('created', 'sent', 'viewed', 'pending', 'expired', 'cancelled', 'failed'),
+			true
+		);
 	}
 
 	/**
@@ -658,10 +790,19 @@ class plgVmPaymentChip extends vmPSPlugin
 	 *
 	 * @return void
 	 */
-	private function processPaymentStatus($payment, $method)
+	private function processPaymentStatus($payment, $method, $fromCallback = false)
 	{
-		$purchaseId = (string) $payment['id'];
-		$status = isset($payment['status']) ? strtolower((string) $payment['status']) : '';
+		$purchaseId = isset($payment['id']) ? (string) $payment['id'] : '';
+		if ($purchaseId === '')
+		{
+			return;
+		}
+
+		$status = isset($payment['status']) ? strtolower(trim((string) $payment['status'])) : '';
+		if ($status === '')
+		{
+			return;
+		}
 
 		$reference = isset($payment['reference']) ? (string) $payment['reference'] : '';
 		if ($reference === '' && isset($payment['purchase']['reference']))
@@ -680,39 +821,174 @@ class plgVmPaymentChip extends vmPSPlugin
 			return;
 		}
 
-		$modelOrder = VmModel::getModel('orders');
-		$order = array();
-		$order['customer_notified'] = 0;
-		$order['comments'] = 'CHIP payment ' . $purchaseId . ' status: ' . $status;
-
-		switch ($status)
+		// Bind this status update to the purchase stored for this order. The
+		// reference alone is not unique on a CHIP account: another purchase
+		// with the same reference must not be able to update this order.
+		$paymentRecord = $this->getDataByOrderId($virtuemartOrderId);
+		if (!$paymentRecord)
 		{
-			case 'paid':
-				$order['order_status'] = isset($method->status_success) ? $method->status_success : 'C';
-				$order['customer_notified'] = 1;
-				$order['comments'] = vmText::sprintf('VMPAYMENT_CHIP_STATUS_PAID', $purchaseId);
+			return;
+		}
+
+		$storedPurchaseId = isset($paymentRecord->chip_purchase_id) ? (string) $paymentRecord->chip_purchase_id : '';
+		if ($storedPurchaseId === '' || !hash_equals($storedPurchaseId, $purchaseId))
+		{
+			$this->logInfo(
+				'CHIP status update rejected: purchase ' . $purchaseId
+				. ' does not match stored purchase for order ' . $reference,
+				'ERROR'
+			);
+
+			return;
+		}
+
+		$storedStatus = isset($paymentRecord->chip_status) ? strtolower(trim((string) $paymentRecord->chip_status)) : '';
+
+		// Signed callbacks are snapshots and can be replayed. When a callback
+		// conflicts with the stored state, resolve the authoritative status
+		// from the CHIP API before applying anything.
+		if ($fromCallback && $storedStatus !== '' && $storedStatus !== $status
+			&& !$this->isForwardStatusTransition($storedStatus, $status))
+		{
+			$api = $this->getApi($method);
+			$current = $api->getPurchase($purchaseId);
+			if (!is_array($current) || empty($current['id']) || (string) $current['id'] !== $purchaseId)
+			{
+				$this->logInfo(
+					'CHIP callback conflict for ' . $purchaseId
+					. ' could not be resolved from the API (status ' . $status . ')',
+					'ERROR'
+				);
+
+				return;
+			}
+
+			$status = isset($current['status']) ? strtolower(trim((string) $current['status'])) : '';
+			if ($status === '')
+			{
+				return;
+			}
+		}
+
+		$incomingGroup = $this->getStatusGroup($status);
+		if ($incomingGroup === '')
+		{
+			// Unknown/unmapped status: leave the order unchanged.
+			$this->logInfo('CHIP status ' . $status . ' ignored for order ' . $reference, 'message');
+
+			return;
+		}
+
+		$modelOrder = VmModel::getModel('orders');
+		$order = $modelOrder->getOrder($virtuemartOrderId);
+		$currentOrderStatus = isset($order['details']['BT']->order_status)
+			? (string) $order['details']['BT']->order_status
+			: '';
+
+		$pendingStatus  = (isset($method->status_pending) && $method->status_pending !== '') ? $method->status_pending : 'P';
+		$successStatus  = (isset($method->status_success) && $method->status_success !== '') ? $method->status_success : 'C';
+		$refundedStatus = (isset($method->status_refunded) && $method->status_refunded !== '') ? $method->status_refunded : 'R';
+		$canceledStatus = (isset($method->status_canceled) && $method->status_canceled !== '') ? $method->status_canceled : 'X';
+
+		// Never transition a refunded payment/order back to an active state.
+		if ($incomingGroup !== 'refunded'
+			&& ($storedStatus === 'refunded' || $currentOrderStatus === $refundedStatus))
+		{
+			$this->logInfo(
+				'CHIP status ' . $status . ' rejected for refunded order ' . $reference,
+				'ERROR'
+			);
+
+			return;
+		}
+
+		// Idempotent replay: the stored status already matches.
+		if ($storedStatus === $status)
+		{
+			return;
+		}
+
+		$storedGroup = $this->getStatusGroup($storedStatus);
+
+		// Label change within the same lifecycle group (e.g. paid -> cleared,
+		// created -> sent): record the status only; do not re-notify or revert
+		// the VirtueMart order status.
+		if ($storedGroup !== '' && $storedGroup === $incomingGroup && $incomingGroup !== 'refunded')
+		{
+			$this->updateInternalData($virtuemartOrderId, array('chip_status' => $status));
+			$this->logInfo('CHIP status ' . $status . ' recorded for order ' . $reference, 'message');
+
+			return;
+		}
+
+		$customerNotified = 0;
+		$comments = 'CHIP payment ' . $purchaseId . ' status: ' . $status;
+
+		switch ($incomingGroup)
+		{
+			case 'success':
+				$targetStatus = $successStatus;
+				$customerNotified = 1;
+				$comments = vmText::sprintf('VMPAYMENT_CHIP_STATUS_PAID', $purchaseId);
 				break;
 			case 'pending':
-				$order['order_status'] = isset($method->status_pending) ? $method->status_pending : 'P';
+				$targetStatus = $pendingStatus;
 				break;
 			case 'refunded':
-				$order['order_status'] = isset($method->status_refunded) ? $method->status_refunded : 'R';
+				$targetStatus = $refundedStatus;
 				break;
-			case 'expired':
-			case 'cancelled':
 			case 'failed':
 			default:
-				$order['order_status'] = isset($method->status_canceled) ? $method->status_canceled : 'X';
+				$targetStatus = $canceledStatus;
 				break;
 		}
 
-		$modelOrder->updateStatusForOneOrder($virtuemartOrderId, $order, true);
+		// Only move the order forward. Do not downgrade confirmed/shipped/
+		// refunded orders from a late or replayed notification.
+		$shouldUpdateOrder = true;
+		if (in_array($incomingGroup, array('pending', 'failed'), true))
+		{
+			if ($currentOrderStatus !== ''
+				&& $currentOrderStatus !== $pendingStatus
+				&& $currentOrderStatus !== $canceledStatus)
+			{
+				$shouldUpdateOrder = false;
+			}
+		}
+		elseif ($incomingGroup === 'success')
+		{
+			if ($currentOrderStatus !== ''
+				&& !in_array($currentOrderStatus, array($pendingStatus, $canceledStatus, $successStatus), true))
+			{
+				$shouldUpdateOrder = false;
+			}
+		}
+		elseif ($incomingGroup === 'refunded' && $currentOrderStatus === $refundedStatus)
+		{
+			$shouldUpdateOrder = false;
+		}
+
+		if ($shouldUpdateOrder && $currentOrderStatus === $targetStatus)
+		{
+			$shouldUpdateOrder = false;
+		}
+
+		if ($shouldUpdateOrder)
+		{
+			$orderData = array(
+				'order_status'      => $targetStatus,
+				'customer_notified' => $customerNotified,
+				'comments'          => $comments,
+			);
+
+			$modelOrder->updateStatusForOneOrder($virtuemartOrderId, $orderData, true);
+		}
 
 		// Record the status in the internal table.
 		$this->updateInternalData($virtuemartOrderId, array('chip_status' => $status));
 
-		// Clear the cart once the payment is final.
-		if ($status === 'paid')
+		// Clear the cart once the payment is successful.
+		if ($incomingGroup === 'success')
 		{
 			$this->emptyCart(null, $reference);
 		}
@@ -814,7 +1090,7 @@ class plgVmPaymentChip extends vmPSPlugin
 		// Set the headline message based on the actual payment outcome.
 		if ($paymentResponse !== null)
 		{
-			if ($chipStatus === 'paid')
+			if ($this->isSuccessStatus($chipStatus))
 			{
 				$paymentResponse = vmText::_('COM_VIRTUEMART_CART_THANKYOU');
 			}
@@ -893,30 +1169,49 @@ class plgVmPaymentChip extends vmPSPlugin
 			return null;
 		}
 
-		// Never let a replayed cancel URL downgrade a completed payment.
-		$storedStatus = isset($paymentTable->chip_status) ? strtolower((string) $paymentTable->chip_status) : '';
-		if ($storedStatus === 'paid' || $storedStatus === 'refunded')
+		// Only cancel an explicitly unpaid payment. Paid, cleared, settled,
+		// refunded, pending_refund, chargeback and unknown statuses are refused.
+		$storedStatus = isset($paymentTable->chip_status) ? strtolower(trim((string) $paymentTable->chip_status)) : '';
+		if (!$this->isCancelableUnpaidStatus($storedStatus))
 		{
 			return null;
 		}
 
 		$purchaseId = isset($paymentTable->chip_purchase_id) ? (string) $paymentTable->chip_purchase_id : '';
-		if ($purchaseId !== '')
+		if ($purchaseId === '')
 		{
-			$api = $this->getApi($method);
-			$payment = $api->getPurchase($purchaseId);
+			// Without a stored purchase id the gateway state cannot be verified.
+			return null;
+		}
 
-			if (!is_array($payment) || empty($payment['id']))
-			{
-				// Fail closed when the gateway status cannot be verified.
-				return null;
-			}
+		$api = $this->getApi($method);
+		$payment = $api->getPurchase($purchaseId);
 
-			$gatewayStatus = isset($payment['status']) ? strtolower((string) $payment['status']) : '';
-			if ($gatewayStatus === 'paid' || $gatewayStatus === 'refunded')
-			{
-				return null;
-			}
+		if (!is_array($payment) || empty($payment['id']) || (string) $payment['id'] !== $purchaseId)
+		{
+			// Fail closed when the gateway purchase/id cannot be verified.
+			return null;
+		}
+
+		$gatewayStatus = isset($payment['status']) ? strtolower(trim((string) $payment['status'])) : '';
+		if (!$this->isCancelableUnpaidStatus($gatewayStatus))
+		{
+			return null;
+		}
+
+		// Do not reset confirmed, shipped, refunded or otherwise non-pending
+		// VirtueMart orders back to pending.
+		$modelOrder = VmModel::getModel('orders');
+		$order = $modelOrder->getOrder($virtuemartOrderId);
+		$currentOrderStatus = isset($order['details']['BT']->order_status)
+			? (string) $order['details']['BT']->order_status
+			: '';
+		$pendingStatus = (isset($method->status_pending) && $method->status_pending !== '') ? $method->status_pending : 'P';
+		if ($currentOrderStatus !== $pendingStatus)
+		{
+			$this->logInfo('CHIP cancel redirect refused for order ' . $orderNumber . ' in status ' . $currentOrderStatus, 'ERROR');
+
+			return null;
 		}
 
 		vmInfo(vmText::_('VMPAYMENT_CHIP_PAYMENT_CANCELLED'));
