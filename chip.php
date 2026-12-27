@@ -294,33 +294,44 @@ class plgVmPaymentChip extends vmPSPlugin
 	 *
 	 * @param string $orderNumber
 	 * @param object $method
+	 * @param int    $paymentMethodId
 	 *
 	 * @return string
 	 */
-	private function buildRedirectToken($orderNumber, $method)
+	private function buildRedirectToken($orderNumber, $method, $paymentMethodId)
 	{
-		$secret = isset($method->secret_key) ? (string) $method->secret_key : '';
+		$secret = isset($method->secret_key) ? trim((string) $method->secret_key) : '';
+		$message = (string) $orderNumber . "\0" . (int) $paymentMethodId;
 
-		return hash_hmac('sha256', (string) $orderNumber, $secret);
+		return hash_hmac('sha256', $message, $secret);
 	}
 
 	/**
-	 * Verify a redirect token against the order number and method secret.
+	 * Verify a redirect token against the order number, method id and secret.
 	 *
 	 * @param string $orderNumber
-	 * @param string $token
+	 * @param mixed  $token
 	 * @param object $method
+	 * @param int    $paymentMethodId
 	 *
 	 * @return bool
 	 */
-	private function verifyRedirectToken($orderNumber, $token, $method)
+	private function verifyRedirectToken($orderNumber, $token, $method, $paymentMethodId)
 	{
-		if ($orderNumber === '' || $token === '')
+		if (!is_string($orderNumber) || !is_string($token) || $orderNumber === '' || $token === '')
 		{
 			return false;
 		}
 
-		return hash_equals($this->buildRedirectToken($orderNumber, $method), (string) $token);
+		$secret = isset($method->secret_key) ? trim((string) $method->secret_key) : '';
+		if ($secret === '')
+		{
+			return false;
+		}
+
+		$message = $orderNumber . "\0" . (int) $paymentMethodId;
+
+		return hash_equals(hash_hmac('sha256', $message, $secret), $token);
 	}
 
 	/**
@@ -339,7 +350,7 @@ class plgVmPaymentChip extends vmPSPlugin
 		$lang = vRequest::getCmd('lang', '');
 		$orderNumber = (string) $bt->order_number;
 		$paymentMethodId = (int) $bt->virtuemart_paymentmethod_id;
-		$token = rawurlencode($this->buildRedirectToken($orderNumber, $method));
+		$token = rawurlencode($this->buildRedirectToken($orderNumber, $method, $paymentMethodId));
 		$encodedOrderNumber = rawurlencode($orderNumber);
 		$encodedLang = rawurlencode((string) $lang);
 
@@ -742,6 +753,11 @@ class plgVmPaymentChip extends vmPSPlugin
 		$orderNumber = vRequest::getString('on', '');
 		$token = vRequest::getString('token', '');
 
+		if (!is_string($orderNumber) || !is_string($token))
+		{
+			return null;
+		}
+
 		if (!($method = $this->getVmPluginMethod($virtuemartPaymentMethodId)))
 		{
 			return null;
@@ -752,9 +768,9 @@ class plgVmPaymentChip extends vmPSPlugin
 			return null;
 		}
 
-		if (!$this->verifyRedirectToken($orderNumber, $token, $method))
+		if (!$this->verifyRedirectToken($orderNumber, $token, $method, $virtuemartPaymentMethodId))
 		{
-			$this->logInfo('CHIP response token verification failed for order ' . $orderNumber, 'ERROR');
+			$this->logInfo('CHIP response redirect token verification failed', 'ERROR');
 
 			return null;
 		}
@@ -765,6 +781,12 @@ class plgVmPaymentChip extends vmPSPlugin
 		}
 
 		if (!($paymentTable = $this->getDataByOrderId($virtuemartOrderId)))
+		{
+			return null;
+		}
+
+		if (!isset($paymentTable->virtuemart_paymentmethod_id)
+			|| (int) $paymentTable->virtuemart_paymentmethod_id !== (int) $virtuemartPaymentMethodId)
 		{
 			return null;
 		}
@@ -803,7 +825,8 @@ class plgVmPaymentChip extends vmPSPlugin
 		}
 
 		$link = JRoute::_('index.php?option=com_virtuemart&view=orders&layout=details&order_number=' . rawurlencode((string) $orderNumber) . '&order_pass=' . rawurlencode((string) $order['details']['BT']->order_pass), false);
-		$html .= '<br /><a class="vm-button-correct" href="' . $link . '">' . vmText::_('COM_VIRTUEMART_ORDER_VIEW_ORDER') . '</a>';
+		$escapedLink = htmlspecialchars($link, ENT_QUOTES, 'UTF-8');
+		$html .= '<br /><a class="vm-button-correct" href="' . $escapedLink . '">' . vmText::_('COM_VIRTUEMART_ORDER_VIEW_ORDER') . '</a>';
 
 		$cart = VirtueMartCart::getCart();
 		$cart->emptyCart();
@@ -827,6 +850,11 @@ class plgVmPaymentChip extends vmPSPlugin
 		$virtuemartPaymentMethodId = vRequest::getInt('pm', 0);
 		$token = vRequest::getString('token', '');
 
+		if (!is_string($orderNumber) || !is_string($token))
+		{
+			return null;
+		}
+
 		if (empty($orderNumber) || empty($virtuemartPaymentMethodId) || !$this->selectedThisByMethodId($virtuemartPaymentMethodId))
 		{
 			return null;
@@ -842,9 +870,9 @@ class plgVmPaymentChip extends vmPSPlugin
 			return null;
 		}
 
-		if (!$this->verifyRedirectToken($orderNumber, $token, $method))
+		if (!$this->verifyRedirectToken($orderNumber, $token, $method, $virtuemartPaymentMethodId))
 		{
-			$this->logInfo('CHIP cancel token verification failed for order ' . $orderNumber, 'ERROR');
+			$this->logInfo('CHIP cancel redirect token verification failed', 'ERROR');
 
 			return null;
 		}
@@ -855,6 +883,12 @@ class plgVmPaymentChip extends vmPSPlugin
 		}
 
 		if (!($paymentTable = $this->getDataByOrderId($virtuemartOrderId)))
+		{
+			return null;
+		}
+
+		if (!isset($paymentTable->virtuemart_paymentmethod_id)
+			|| (int) $paymentTable->virtuemart_paymentmethod_id !== (int) $virtuemartPaymentMethodId)
 		{
 			return null;
 		}
